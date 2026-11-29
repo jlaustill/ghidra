@@ -81,6 +81,7 @@ class BitFieldInsertTransform : public BitFieldTransform {
   PcodeOp *finalWriteOp;		///< STORE to bitfields or op outputing to bitfields
   Varnode *originalValue;		///< Value prior to insertion
   Varnode *mappedVn;			///< Bitfield container written to
+  bool mappedThroughMultiequal;	///< The final write reaches the mapped storage through a MULTIEQUAL
   list<InsertRecord> insertList;	///< Insertion actions
   bool verifyLoadStoreOriginalValue(uintb mask) const;		///< Test for other STORE ops interfering with the \e original \e value
   bool verifyMappedOriginalValue(uintb mask) const;		///< Test for other ops interfering with the mapped \e original \e value
@@ -109,7 +110,7 @@ class BitFieldInsertTransform : public BitFieldTransform {
   void foldPtrsub(PcodeOp *loadOp) const;		///< Try to mark PTRSUB as part of INSERT
   void checkRedundancy(const InsertRecord &rec);	///< Check if value is getting INSERTed twice and remove second
 public:
-  BitFieldInsertTransform(Funcdata *f,PcodeOp *op,Datatype *dt,int4 off);	///< Construct from a terminating op
+  BitFieldInsertTransform(Funcdata *f,PcodeOp *op,Datatype *dt,int4 off,int4 slot=0);	///< Construct from a terminating op; slot of the input to follow when op is an INDIRECT or MULTIEQUAL
   bool doTrace(void);		 			///< Trace bitfields backward from the terminating op
   void apply(void);					///< Transform recovered expressions into INSERT operations
 
@@ -134,7 +135,8 @@ class BitFieldPullTransform : public BitFieldTransform {
     enum {
       normal = 0,			///< A single field pull
       equal = 1,			///< Pull for INT_EQUAL or INT_NOTEQUAL
-      aborted = 2			///< Code to indicate that the pull for the entire PcodeOp should be aborted
+      aborted = 2,			///< Code to indicate that the pull for the entire PcodeOp should be aborted
+      pairequal = 3			///< Pull matching fields from both sides of an INT_EQUAL or INT_NOTEQUAL
     };
     friend class BitFieldPullTransform;
     Varnode *readVn;			///< Varnode holding pulled value
@@ -145,9 +147,13 @@ class BitFieldPullTransform : public BitFieldTransform {
     int4 numBits;			///< Number of bits in field being pulled
     int4 leftShift;			///< Amount final field is left shifted
     uintb mask;				///< Mask representing the bitfield within the Varnode
+    Varnode *otherRoot;			///< Root Varnode for the other side of a paired comparison
+    const TypeBitField *otherField;	///< Matching bitfield on the other side of a paired comparison
+    int4 otherSlot;			///< Slot of the other comparison input
   public:
     PullRecord(const BitFieldNodeState &state,PcodeOp *op);	///< Construct pull record for a specific PcodeOp read
     PullRecord(const BitFieldNodeState &state,PcodeOp *op,uintb val);	///< Construct record for a pull into an INT_EQUAL or INT_NOTEQUAL
+    PullRecord(const BitFieldNodeState &state,PcodeOp *op,Varnode *other,const TypeBitField *field,int4 slot);	///< Construct paired field comparison pull
     PullRecord(PcodeOp *op);					///< Construct record representing an abort
     bool operator<(const PullRecord &op2) const;		///< Compare records
   };

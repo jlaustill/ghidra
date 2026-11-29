@@ -1,0 +1,62 @@
+<decompilertest>
+<binaryimage arch="PowerPC:BE:32:default">
+<bytechunk space="ram" offset="0x0" readonly="true">
+3fe000403bffe974a17f0030556b0524b17f00304e80002048000028600000006000000060000000600000006000000060000000600000006000000060000000
+3d800041898cb21b2c0c0000418200183fe000403bffe974a17f0030556b0524b17f00304e800020480000186000000060000000600000006000000060000000
+3d800041898cb21b2c0c00003fe000403bffe97441820014a17f0030616b1000b17f003048000010a17f0030556b0524b17f00304e8000206000000060000000
+3fc000403bdee974a17e0030556b04e6a19e0032558c04e67c0b600038a000004082000838a0000198be00344e800020
+</bytechunk>
+<symbol space="ram" offset="0x0" name="clear_in_entry_block"/>
+<symbol space="ram" offset="0x40" name="clear_after_branch"/>
+<symbol space="ram" offset="0x80" name="set_or_clear"/>
+<symbol space="ram" offset="0xc0" name="compare_field_instances"/>
+</binaryimage>
+<script>
+  <com>parse line struct fault_word { uint2 f0:1; uint2 f1:1; uint2 f2:1; uint2 f3:1; uint2 f4:1; uint2 f5:1; uint2 f6:1; uint2 f7:1; uint2 f8:1; uint2 f9:1; uint2 f10:1; uint2 f11:1; uint2 f12:1; uint2 f13:1; uint2 f14:1; uint2 f15:1; };</com>
+  <com>map addr r0x3fe9a4 fault_word faults</com>
+  <com>map addr r0x3fe9a6 fault_word prev</com>
+  <com>map addr r0x3fe9a8 char result</com>
+  <com>map addr r0x40b21b char branch_flag</com>
+  <com>parse line extern void clear_in_entry_block(void);</com>
+  <com>parse line extern void clear_after_branch(void);</com>
+  <com>parse line extern void set_or_clear(void);</com>
+  <com>parse line extern void compare_field_instances(void);</com>
+  <com>lo fu clear_in_entry_block</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu compare_field_instances</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu clear_after_branch</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>lo fu set_or_clear</com>
+  <com>decompile</com>
+  <com>print C</com>
+  <com>quit</com>
+</script>
+<stringmatch name="clear_in_entry_block field" min="1" max="1">clear_in_entry_block\(void\)
+.*
+\{
+.*faults\.f12 = 0;</stringmatch>
+<stringmatch name="clear_after_branch field" min="1" max="1">clear_after_branch\(void\)
+.*
+\{
+.*branch_flag !=
+.*faults\.f12 = 0;</stringmatch>
+<stringmatch name="set_or_clear false field" min="1" max="1">set_or_clear\(void\)
+.*
+\{
+.*branch_flag ==
+.*faults\.f12 = 0;</stringmatch>
+<stringmatch name="set_or_clear true field" min="1" max="1">set_or_clear\(void\)
+.*
+\{
+.*branch_flag ==
+.*faults\.f12 = 0;
+.*\}
+.*else
+.*faults\.f12 = 1;</stringmatch>
+<stringmatch name="compare corresponding fields" min="1" max="1">result = faults\.f12 == prev\.f12;</stringmatch>
+<stringmatch name="no raw field piece or compare mask" min="0" max="0">(_0_2_|.*&amp; 0x1000.*)</stringmatch>
+</decompilertest>

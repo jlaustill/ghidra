@@ -158,7 +158,8 @@ bool BitFieldInsertTransform::checkPulledOriginalValue(BitFieldNodeState &state)
 }
 
 /// If the Varnode is a the initial value of the storage being inserted into, return \b true.
-/// This can be either the result of the initial LOAD or the mapped storage location being read directly.
+/// This can be the initial LOAD, mapped storage read directly, or a MULTIEQUAL of address-tied versions
+/// of the same mapped storage.
 /// \param vn is the given Varnode to check
 /// \return \b true if it is the original value
 bool BitFieldInsertTransform::checkOriginalBase(Varnode *vn)
@@ -173,6 +174,23 @@ bool BitFieldInsertTransform::checkOriginalBase(Varnode *vn)
   }
   else {
     if (mappedVn == vn) return false;
+    if (vn->isWritten() && vn->getDef()->code() == CPUI_MULTIEQUAL) {
+      PcodeOp *multiOp = vn->getDef();
+      bool sameStorageInputs = true;
+      for(int4 i=0;i<multiOp->numInput();++i) {
+        Varnode *in = multiOp->getIn(i);
+        if (in == mappedVn || !in->isAddrTied() || in->getAddr() != mappedVn->getAddr() ||
+            in->getSize() != mappedVn->getSize()) {
+          sameStorageInputs = false;
+          break;
+        }
+      }
+      if (sameStorageInputs) {
+        // This MULTIEQUAL carries the original mapped value across control-flow paths.
+        originalValue = vn;
+        return true;
+      }
+    }
     if (mappedVn->getAddr() != vn->getAddr() || mappedVn->getSize() != vn->getSize())
       return false;
     if (!vn->isAddrTied()) return false;
@@ -788,9 +806,11 @@ void BitFieldInsertTransform::checkRedundancy(const InsertRecord &rec)
 /// \param op is the p-code terminating the putative bitfield expression
 /// \param dt is the structure containing bitfields
 /// \param off is the amount of offset
-BitFieldInsertTransform::BitFieldInsertTransform(Funcdata *f,PcodeOp *op,Datatype *dt,int4 off)
+/// \param slot is the slot of the input to follow when op is an INDIRECT or MULTIEQUAL
+BitFieldInsertTransform::BitFieldInsertTransform(Funcdata *f,PcodeOp *op,Datatype *dt,int4 off,int4 slot)
   : BitFieldTransform(f,dt,off)
 {
+  mappedThroughMultiequal = false;
   if (initialOffset == -1)
     return;
   finalWriteOp = op;
@@ -798,14 +818,16 @@ BitFieldInsertTransform::BitFieldInsertTransform(Funcdata *f,PcodeOp *op,Datatyp
   if (finalWriteOp->code() == CPUI_STORE) {
     outvn = finalWriteOp->getIn(2);
   }
-  else if (finalWriteOp->code() == CPUI_INDIRECT) {
-    mappedVn = finalWriteOp->getOut();		// Keep the storage location of the INDIRECT output
-    outvn = op->getIn(0);
+  else if (finalWriteOp->code() == CPUI_INDIRECT || finalWriteOp->code() == CPUI_MULTIEQUAL) {
+    if (op->code() == CPUI_MULTIEQUAL)
+      mappedThroughMultiequal = true;
+    mappedVn = finalWriteOp->getOut();		// Keep the storage location of the INDIRECT or MULTIEQUAL output
+    outvn = op->getIn(slot);
     if (!outvn->isWritten()) return;
-    finalWriteOp = outvn->getDef();		// But use the op feeding the INDIRECT as the finalWriteOp
+    finalWriteOp = outvn->getDef();		// But use the op feeding the INDIRECT or MULTIEQUAL as the finalWriteOp
     if (!mappedVn->isAddrTied())
       return;
-    // Check that op feeding INDIRECT is in the allowed list
+    // Check that op feeding INDIRECT or MULTIEQUAL is in the allowed list
     if (!binary_search(allowedFinalWrites.begin(),allowedFinalWrites.end(),finalWriteOp->code()))
       return;
   }
@@ -994,6 +1016,13 @@ void BitFieldInsertTransform::apply(void)
     }
     iter = insertList.begin();
     PcodeOp *insertOp = setInsertInputs(finalWriteOp, *iter);	// Redefine finalWriteOp as INSERT, preserving original output
+    if (mappedThroughMultiequal) {	// Make the INSERT write the mapped storage itself, so it merges with the mapped variable
+      Varnode *oldOut = insertOp->getOut();
+      func->opUnsetOutput(insertOp);
+      Varnode *newOut = func->newVarnodeOut(containerSize, mappedVn->getAddr(), insertOp);
+      func->totalReplace(oldOut, newOut);
+      func->deleteVarnode(oldOut);
+    }
     insertOp->getOut()->updateType(partialType);
     addFieldShift(insertOp, *iter);
     ++iter;
@@ -1031,6 +1060,9 @@ BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState &state,Pco
   numBits = state.field->bits.numBits;
   leftShift = state.bitsField.leastSigBit;
   mask = 0;
+  otherRoot = (Varnode *)0;
+  otherField = (const TypeBitField *)0;
+  otherSlot = -1;
 }
 
 /// \param state holds the extracted Varnode and the position of the bitfield at the point of extraction
@@ -1047,6 +1079,26 @@ BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState &state,Pco
   numBits = state.field->bits.numBits;
   leftShift = state.bitsField.leastSigBit;
   mask = val;
+  otherRoot = (Varnode *)0;
+  otherField = (const TypeBitField *)0;
+  otherSlot = -1;
+}
+
+BitFieldPullTransform::PullRecord::PullRecord(const BitFieldNodeState &state,PcodeOp *op,
+					      Varnode *other,const TypeBitField *field,int4 slot)
+
+{
+  type = pairequal;
+  readVn = state.node;
+  readOp = op;
+  dt = state.field->type;
+  pos = state.origLeastSigBit;
+  numBits = state.field->bits.numBits;
+  leftShift = 0;
+  mask = 0;
+  otherRoot = other;
+  otherField = field;
+  otherSlot = slot;
 }
 
 /// \param op is the PcodeOp whose input pull is being aborted
@@ -1061,6 +1113,9 @@ BitFieldPullTransform::PullRecord::PullRecord(PcodeOp *op)
   numBits = 0;
   leftShift = 0;
   mask = 0;
+  otherRoot = (Varnode *)0;
+  otherField = (const TypeBitField *)0;
+  otherSlot = -1;
 }
 
 /// Sort based on the PcodeOp whose input is being pulled
@@ -1330,7 +1385,49 @@ void BitFieldPullTransform::handleEqualForward(const BitFieldNodeState &state,Pc
 {
   Varnode *cvn = op->getIn(1);
   if (state.bitsField.byteSize > sizeof(uintb)) return;
-  if (!cvn->isConstant()) return;
+  if (!cvn->isConstant()) {
+    int4 slot = op->getSlot(state.node);
+    int4 otherSlot = 1 - slot;
+    Varnode *otherRoot = (Varnode *)0;
+    const TypeBitField *otherField = (const TypeBitField *)0;
+    if (slot >= 0 && state.field != (const TypeBitField *)0 &&
+        state.field->bits.numBits == state.bitsField.numBits &&
+        state.node->isWritten() && state.node->getDef()->code() == CPUI_INT_AND) {
+      PcodeOp *nodeAnd = state.node->getDef();
+      Varnode *nodeMask = nodeAnd->getIn(1);
+      Varnode *other = op->getIn(otherSlot);
+      if (nodeMask->isConstant() && other->isWritten() &&
+          other->getDef()->code() == CPUI_INT_AND) {
+        PcodeOp *otherAnd = other->getDef();
+        Varnode *otherMask = otherAnd->getIn(1);
+        if (nodeMask->isConstant() && nodeMask->getOffset() == state.bitsField.getMask() &&
+            otherMask->isConstant() && otherMask->getOffset() == nodeMask->getOffset()) {
+          otherRoot = otherAnd->getIn(0);
+          Datatype *otherDt = otherRoot->getTypeReadFacing(otherAnd);
+          if (otherDt->hasBitfields() && otherRoot->getSize() == root->getSize()) {
+            BitFieldPullTransform otherTransform(func,otherRoot,otherDt,0);
+            if (otherTransform.initialOffset != -1) {
+              list<BitFieldNodeState>::const_iterator iter;
+              for(iter=otherTransform.workList.begin();iter!=otherTransform.workList.end();++iter) {
+                const BitFieldNodeState &candidate(*iter);
+                if (candidate.field == (const TypeBitField *)0) continue;
+                if (candidate.bitsField.compare(state.bitsField) != 0) continue;
+                if (candidate.field->bits.compare(state.field->bits) != 0) continue;
+                if (candidate.field->type->getMetatype() != state.field->type->getMetatype()) continue;
+                otherField = candidate.field;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (otherField != (const TypeBitField *)0)
+      pullList.emplace_back(state,op,otherRoot,otherField,otherSlot);
+    else
+      pullList.emplace_back(op);	// Abort any pulls into this op
+    return;
+  }
   if (state.field != (const TypeBitField *)0 && state.field->bits.numBits == state.bitsField.numBits) {
     uintb val = state.bitsField.getMask();
     pullList.emplace_back(state,op,val);
@@ -1436,6 +1533,13 @@ void BitFieldPullTransform::applyRecord(PullRecord &rec,TransformState &state)
 
 {
   PcodeOp *modOp;
+  Varnode *oldReadVn = rec.readVn;
+  Varnode *otherVn = (Varnode *)0;
+  PcodeOp *otherModOp = (PcodeOp *)0;
+  if (rec.type == PullRecord::pairequal) {
+    otherVn = rec.readOp->getIn(rec.otherSlot);
+    otherModOp = otherVn->getDef();
+  }
   if (rec.readOp == (PcodeOp *)0) {	// null here indicates readVn contains a complete pull
     modOp = rec.readVn->getDef();	// readVn always has a defining op
     func->opUnsetOutput(modOp);	// set up to modify the definition of readVn
@@ -1490,10 +1594,34 @@ void BitFieldPullTransform::applyRecord(PullRecord &rec,TransformState &state)
   else if (rec.dt->getMetatype() == TYPE_BOOL && pullOut->getSize() == 1 && rec.numBits == 1) {
     pullOut->updateType(rec.dt);
   }
+  if (rec.type == PullRecord::pairequal) {
+    PcodeOp *otherPullOp = func->newOp(3,otherModOp->getAddr());
+    func->opSetOpcode(otherPullOp,
+                      (rec.otherField->type->getMetatype() == TYPE_INT) ? CPUI_SPULL : CPUI_ZPULL);
+    func->opSetInput(otherPullOp,rec.otherRoot,0);
+    func->opSetInput(otherPullOp,func->newConstant(4,rec.pos),1);
+    func->opSetInput(otherPullOp,func->newConstant(4,rec.numBits),2);
+    Varnode *otherPullOut = func->newUniqueOut(otherVn->getSize(),otherPullOp);
+    func->opInsertAfter(otherPullOp,otherModOp);
+    func->opSetInput(rec.readOp,otherPullOut,rec.otherSlot);
+    if (otherPullOut->getType()->getMetatype() == TYPE_UNKNOWN) {
+      Datatype *dt = func->getArch()->types->resizeInteger(rec.otherField->type,otherPullOut->getSize());
+      otherPullOut->updateType(dt);
+    }
+    else if (rec.otherField->type->getMetatype() == TYPE_BOOL && otherPullOut->getSize() == 1 &&
+             rec.numBits == 1) {
+      otherPullOut->updateType(rec.otherField->type);
+    }
+  }
   if (modOp != rec.readOp) {
     Varnode *outvn = modOp->getOut();
-    if (outvn == (Varnode *)0 || outvn->hasNoDescend())
+    if (rec.type != PullRecord::pairequal && (outvn == (Varnode *)0 || outvn->hasNoDescend()))
       func->opDestroyRecursive(modOp, state.deadScratch);
+  }
+  if (rec.type == PullRecord::pairequal) {
+    func->destroyVarnodeRecursive(oldReadVn);
+    if (otherVn != oldReadVn)
+      func->destroyVarnodeRecursive(otherVn);
   }
   state.count += 1;
 }
@@ -1635,7 +1763,35 @@ bool BitFieldPullTransform::doTrace(void)
   pullList.sort();
   list<PullRecord>::iterator iter = pullList.begin();
   while(iter != pullList.end()) {
-    if ((*iter).type != PullRecord::normal)
+    if ((*iter).type != PullRecord::pairequal) {
+      ++iter;
+      continue;
+    }
+    PcodeOp *op = (*iter).readOp;
+    int4 recordCount = 0;
+    list<PullRecord>::iterator scan;
+    for(scan=pullList.begin();scan!=pullList.end();++scan) {
+      if ((*scan).readOp == op)
+        ++recordCount;
+    }
+    if (recordCount > 1) {
+      scan = pullList.begin();
+      while(scan != pullList.end()) {
+        if ((*scan).readOp == op)
+          scan = pullList.erase(scan);
+        else
+          ++scan;
+      }
+      iter = pullList.begin();
+    }
+    else
+      ++iter;
+  }
+  iter = pullList.begin();
+  while(iter != pullList.end()) {
+    if ((*iter).type == PullRecord::pairequal)
+      ++iter;
+    else if ((*iter).type != PullRecord::normal)
       iter = testCompareGroup(iter);
     else
       ++iter;
@@ -1697,6 +1853,67 @@ void RuleBitFieldOut::getOpList(vector<uint4> &oplist) const
   oplist.insert(oplist.end(),BitFieldInsertTransform::allowedFinalWrites.begin(),BitFieldInsertTransform::allowedFinalWrites.end());
 }
 
+static bool hasCallOrMappedAccess(BlockBasic *bl, list<PcodeOp *>::const_iterator iter, Varnode *mapped)
+{
+  for(;iter!=bl->endOp();++iter) {
+    PcodeOp *op = *iter;
+    if (op->isCall() || op->code() == CPUI_LOAD || op->code() == CPUI_STORE ||
+        op->code() == CPUI_CALLOTHER) return true;
+    Varnode *outvn = op->getOut();
+    if (outvn != (Varnode *)0 && outvn->overlap(*mapped) >= 0) return true;
+    for(int4 j=0;j<op->numInput();++j) {
+      if (op->getIn(j)->overlap(*mapped) >= 0) return true;
+    }
+  }
+  return false;
+}
+
+/// \brief Check that every MULTIEQUAL input is a mapped storage value or a safe write to it
+///
+/// Each input must either be the mapped storage at the same address and size, or be written in its
+/// corresponding predecessor block or along a bounded single-successor path leading to it. Intervening blocks
+/// must also have a single predecessor. A non-mapped write may only have this MULTIEQUAL or same-storage
+/// MULTIEQUALs as descendants, and there must be no call, potentially aliased memory operation, or
+/// mapped-storage access after its definition or on the intervening path.
+/// \param multiOp is the MULTIEQUAL whose output is the mapped storage
+/// \return \b true if every input can be treated as a value of the mapped storage
+static bool isMappedMultiequal(PcodeOp *multiOp)
+{
+  FlowBlock *multiBl = multiOp->getParent();
+  Varnode *mapped = multiOp->getOut();
+  for(int4 i=0;i<multiOp->numInput();++i) {
+    Varnode *in = multiOp->getIn(i);
+    if (in->isAddrTied() && in->getAddr() == mapped->getAddr() && in->getSize() == mapped->getSize())
+      continue;
+    if (!in->isWritten()) return false;
+    PcodeOp *defOp = in->getDef();
+    BlockBasic *bl = defOp->getParent();
+    FlowBlock *b = multiBl->getIn(i);
+    int4 steps = 0;
+    while (b != bl) {
+      if (b == (FlowBlock *)0 || steps >= 8 || b->sizeIn() != 1 || b->sizeOut() != 1) return false;
+      BlockBasic *intermediate = (BlockBasic *)b;
+      if (hasCallOrMappedAccess(intermediate,intermediate->beginOp(),mapped)) return false;
+      b = b->getIn(0);
+      ++steps;
+    }
+    if (bl->sizeOut() != 1) return false;
+    for(list<PcodeOp *>::const_iterator iter=in->beginDescend();iter!=in->endDescend();++iter) {
+      if (*iter == multiOp) continue;
+      PcodeOp *desc = *iter;
+      Varnode *descOut = desc->getOut();
+      if (desc->code() == CPUI_MULTIEQUAL && descOut != (Varnode *)0 && descOut->isAddrTied() &&
+          descOut->getAddr() == mapped->getAddr() && descOut->getSize() == mapped->getSize())
+        continue;
+      return false;
+    }
+    list<PcodeOp *>::const_iterator iter = defOp->getBasicIter();
+    ++iter;
+    if (hasCallOrMappedAccess(bl,iter,mapped)) return false;
+  }
+  return true;
+}
+
 int4 RuleBitFieldOut::applyOp(PcodeOp *op,Funcdata &data)
 
 {
@@ -1713,10 +1930,16 @@ int4 RuleBitFieldOut::applyOp(PcodeOp *op,Funcdata &data)
   while(iter != outvn->endDescend()) {
     PcodeOp *indOp = *iter;
     ++iter;
-    if (indOp->code() != CPUI_INDIRECT) continue;
+    int4 slot = 0;
+    if (indOp->code() == CPUI_MULTIEQUAL) {
+      slot = indOp->getSlot(outvn);
+      if (!isMappedMultiequal(indOp)) continue;
+    }
+    else if (indOp->code() != CPUI_INDIRECT)
+      continue;
     dt = indOp->getOut()->getTypeDefFacing();
     if (dt->hasBitfields()) {
-      BitFieldInsertTransform transform(&data,indOp,dt,0);
+      BitFieldInsertTransform transform(&data,indOp,dt,0,slot);
       if (transform.doTrace()) {
 	transform.apply();
 	return 1;
