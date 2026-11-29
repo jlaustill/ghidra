@@ -1870,9 +1870,10 @@ static bool hasCallOrMappedAccess(BlockBasic *bl, list<PcodeOp *>::const_iterato
 /// \brief Check that every MULTIEQUAL input is a mapped storage value or a safe write to it
 ///
 /// Each input must either be the mapped storage at the same address and size, or be written in its
-/// corresponding predecessor block or on a bounded single-predecessor path leading to it. A non-mapped
-/// write may only have this MULTIEQUAL or same-storage MULTIEQUALs as descendants, and there must be no call
-/// or mapped-storage access after its definition or on the intervening path.
+/// corresponding predecessor block or along a bounded single-successor path leading to it. Intervening blocks
+/// must also have a single predecessor. A non-mapped write may only have this MULTIEQUAL or same-storage
+/// MULTIEQUALs as descendants, and there must be no call or mapped-storage access after its definition or on
+/// the intervening path.
 /// \param multiOp is the MULTIEQUAL whose output is the mapped storage
 /// \return \b true if every input can be treated as a value of the mapped storage
 static bool isMappedMultiequal(PcodeOp *multiOp)
@@ -1889,12 +1890,13 @@ static bool isMappedMultiequal(PcodeOp *multiOp)
     FlowBlock *b = multiBl->getIn(i);
     int4 steps = 0;
     while (b != bl) {
-      if (b == (FlowBlock *)0 || steps >= 8 || b->sizeIn() != 1) return false;
+      if (b == (FlowBlock *)0 || steps >= 8 || b->sizeIn() != 1 || b->sizeOut() != 1) return false;
       BlockBasic *intermediate = (BlockBasic *)b;
       if (hasCallOrMappedAccess(intermediate,intermediate->beginOp(),mapped)) return false;
       b = b->getIn(0);
       ++steps;
     }
+    if (bl->sizeOut() != 1) return false;
     for(list<PcodeOp *>::const_iterator iter=in->beginDescend();iter!=in->endDescend();++iter) {
       if (*iter == multiOp) continue;
       PcodeOp *desc = *iter;
