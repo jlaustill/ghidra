@@ -1,4 +1,6 @@
-<!-- IP: GHIDRA -->
+<!--
+ * IP: GHIDRA
+-->
 <decompilertest>
 <binaryimage arch="PowerPC:BE:32:default">
 <bytechunk space="ram" offset="0x0" readonly="true">
