@@ -1857,7 +1857,8 @@ static bool hasCallOrMappedAccess(BlockBasic *bl, list<PcodeOp *>::const_iterato
 {
   for(;iter!=bl->endOp();++iter) {
     PcodeOp *op = *iter;
-    if (op->isCall()) return true;
+    if (op->isCall() || op->code() == CPUI_LOAD || op->code() == CPUI_STORE ||
+        op->code() == CPUI_CALLOTHER) return true;
     Varnode *outvn = op->getOut();
     if (outvn != (Varnode *)0 && outvn->overlap(*mapped) >= 0) return true;
     for(int4 j=0;j<op->numInput();++j) {
@@ -1872,8 +1873,8 @@ static bool hasCallOrMappedAccess(BlockBasic *bl, list<PcodeOp *>::const_iterato
 /// Each input must either be the mapped storage at the same address and size, or be written in its
 /// corresponding predecessor block or along a bounded single-successor path leading to it. Intervening blocks
 /// must also have a single predecessor. A non-mapped write may only have this MULTIEQUAL or same-storage
-/// MULTIEQUALs as descendants, and there must be no call or mapped-storage access after its definition or on
-/// the intervening path.
+/// MULTIEQUALs as descendants, and there must be no call, potentially aliased memory operation, or
+/// mapped-storage access after its definition or on the intervening path.
 /// \param multiOp is the MULTIEQUAL whose output is the mapped storage
 /// \return \b true if every input can be treated as a value of the mapped storage
 static bool isMappedMultiequal(PcodeOp *multiOp)
