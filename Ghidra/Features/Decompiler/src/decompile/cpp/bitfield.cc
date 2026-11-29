@@ -1400,7 +1400,8 @@ void BitFieldPullTransform::handleEqualForward(const BitFieldNodeState &state,Pc
           other->getDef()->code() == CPUI_INT_AND) {
         PcodeOp *otherAnd = other->getDef();
         Varnode *otherMask = otherAnd->getIn(1);
-        if (otherMask->isConstant() && otherMask->getOffset() == nodeMask->getOffset()) {
+        if (nodeMask->isConstant() && nodeMask->getOffset() == state.bitsField.getMask() &&
+            otherMask->isConstant() && otherMask->getOffset() == nodeMask->getOffset()) {
           otherRoot = otherAnd->getIn(0);
           Datatype *otherDt = otherRoot->getTypeReadFacing(otherAnd);
           if (otherDt->hasBitfields() && otherRoot->getSize() == root->getSize()) {
@@ -1767,16 +1768,22 @@ bool BitFieldPullTransform::doTrace(void)
       continue;
     }
     PcodeOp *op = (*iter).readOp;
-    bool hasOtherRecord = false;
+    int4 recordCount = 0;
     list<PullRecord>::iterator scan;
     for(scan=pullList.begin();scan!=pullList.end();++scan) {
-      if (scan != iter && (*scan).readOp == op) {
-        hasOtherRecord = true;
-        break;
-      }
+      if ((*scan).readOp == op)
+        ++recordCount;
     }
-    if (hasOtherRecord)
-      iter = pullList.erase(iter);
+    if (recordCount > 1) {
+      scan = pullList.begin();
+      while(scan != pullList.end()) {
+        if ((*scan).readOp == op)
+          scan = pullList.erase(scan);
+        else
+          ++scan;
+      }
+      iter = pullList.begin();
+    }
     else
       ++iter;
   }
